@@ -23,9 +23,16 @@ from .storage import StrictStore
 
 LOGGER = logging.getLogger(__name__)
 
-# A pump write whose acknowledgement times out is resent once; after that only
-# readback within the original five-minute deadline can confirm it.
-MAX_WRITE_TIMEOUTS = 2
+# A pump write whose acknowledgement times out is resent at once, and a last time
+# two minutes after the first attempt so a short outage cannot swallow every try.
+# After that only readback can confirm it. All attempts share one deadline.
+CONFIRM_SECONDS = 300
+LAST_RESEND_SECONDS = 120
+MAX_WRITE_TIMEOUTS = 3
+
+
+class ControlPaused(HomeAssistantError):
+    """A temporary condition blocks this write; control stays enabled and resumes."""
 
 
 def is_write_timeout(exc: BaseException) -> bool:
@@ -280,6 +287,10 @@ class AutopilotCoordinator(DataUpdateCoordinator):
                     )
                 if self.storage_error:
                     raise HomeAssistantError("Persistent state cannot be restored")
+                if not self.enabled:
+                    # An expired write from before the stop must not stop control again.
+                    self.pending.clear()
+                    self.write_timeouts.clear()
                 self.enabled = True
                 self.error = ""
                 await self.persist()
@@ -290,7 +301,13 @@ class AutopilotCoordinator(DataUpdateCoordinator):
                 # Match the legacy master-off transition; do not reset offset or heater cap.
                 if was_enabled and not self.ownership_error() and not self.operating_error():
                     try:
-                        await self._write("frequency_limit_entity", 120, release=True)
+                        # No later cycle confirms a release, so resend it here.
+                        for _ in range(2):
+                            await self._write("frequency_limit_entity", 120, release=True)
+                            if not self.write_timeouts.get("frequency_limit_entity"):
+                                break
+                        else:
+                            raise HomeAssistantError("Frequency release was not acknowledged")
                     except HomeAssistantError:
                         self.error = "frequency_release_failed"
                         await self.persist()
@@ -317,7 +334,10 @@ class AutopilotCoordinator(DataUpdateCoordinator):
                 "room_sources",
                 "ownership_reviewed",
             }
-            if any(new.get(key) != self.config.get(key) for key in binding_keys):
+            # The options flow stores an unbound optional source as "", not as missing.
+            if any(
+                (new.get(key) or None) != (self.config.get(key) or None) for key in binding_keys
+            ):
                 self.enabled = False
                 self.error = "bindings_changed_review_takeover"
                 self.transient = Transient()
@@ -343,12 +363,26 @@ class AutopilotCoordinator(DataUpdateCoordinator):
             self._listen()
         await self.async_refresh()
 
+    def _require_writable(self):
+        """Stop on a competing writer; only pause on a temporary pump-mode condition."""
+        if error := self.ownership_error():
+            raise HomeAssistantError(error)
+        if error := self.operating_error():
+            raise ControlPaused(error)
+
+    def _write_failed(self, key: str) -> bool:
+        """Only a readback taken after the deadline proves that a write did not land."""
+        state = self.hass.states.get(self.config[key])
+        return (
+            state is not None
+            and number(state.state) is not None
+            and state.last_reported.timestamp() >= self.pending[key][1]
+        )
+
     async def _write(self, key: str, target: float, release: bool = False):
         if self.closing or (not self.enabled and not release):
             return
-        error = self.ownership_error() or self.operating_error()
-        if error:
-            raise HomeAssistantError(error)
+        self._require_writable()
         if not release:
             latest = self._evaluate()
             if latest.targets.get(key) != target:
@@ -389,15 +423,17 @@ class AutopilotCoordinator(DataUpdateCoordinator):
             urgent = (key == "frequency_limit_entity" and target == 120 and pending[0] < 120) or (
                 target < pending[0]
             )
-            # One resend of the same value after an unacknowledged write, inside its deadline.
+            # Resend the same value after an unacknowledged write, inside its deadline.
+            timeouts = self.write_timeouts.get(key, 0)
+            last_resend = pending[1] - CONFIRM_SECONDS + LAST_RESEND_SECONDS
             retry = (
                 not urgent
-                and self.write_timeouts.get(key) == 1
+                and (timeouts == 1 or (timeouts == 2 and now >= last_resend))
                 and abs(target - pending[0]) < 0.005
                 and now < pending[1]
             )
             if not urgent and not retry:
-                if now >= pending[1]:
+                if self._write_failed(key):
                     raise HomeAssistantError("Pump write was not confirmed within five minutes")
                 return
         if abs(current - target) < 0.005 and not pending:
@@ -408,24 +444,27 @@ class AutopilotCoordinator(DataUpdateCoordinator):
         if key == "heater_limit_entity":
             self.memory.last_add = now
         await self.persist()
+        checkpoint = Memory.restore(asdict(self.memory))
+        # Until the command is sent, a cancelled write must not consume its cooldown.
+        self.memory.last_offset = before_write.last_offset
+        self.memory.last_add = before_write.last_add
         # Recheck ownership after the persistence await and immediately before a write.
-        error = self.ownership_error() or self.operating_error()
-        if error or self.closing:
-            raise HomeAssistantError(error or "Controller unloading")
+        if self.closing:
+            return
+        self._require_writable()
         if not release:
             # Ignore only this proposed write's cooldown when checking new evidence.
             # A fault, stale sample or priority change during disk I/O cancels it.
-            checkpoint = Memory.restore(asdict(self.memory))
             latest = self._evaluate(before_write)
-            self.memory.last_offset = checkpoint.last_offset
-            self.memory.last_add = checkpoint.last_add
             if latest.targets.get(key) != target:
                 await self.persist()
                 return
+        self.memory.last_offset = checkpoint.last_offset
+        self.memory.last_add = checkpoint.last_add
         if not retry:
             self.write_timeouts.pop(key, None)
         # A resend keeps the original deadline, so an unconfirmed value still stops control.
-        self.pending[key] = (target, pending[1] if retry else now + 300)
+        self.pending[key] = (target, pending[1] if retry else now + CONFIRM_SECONDS)
         try:
             await self.hass.services.async_call(
                 "number",
@@ -453,7 +492,7 @@ class AutopilotCoordinator(DataUpdateCoordinator):
 
     async def _async_update_data(self):
         async with self.lock:
-            if self.closing:
+            if self.closing or self.hass.is_stopping:
                 return self.data or {}
             imported = True if self.enabled else self.import_legacy()
             decision = self._evaluate()
@@ -465,6 +504,10 @@ class AutopilotCoordinator(DataUpdateCoordinator):
             if self.enabled and self.hass.is_running and self.ownership_error():
                 self.enabled = False
                 self.error = interlock
+            if self.operating_error():
+                # Lost contact says nothing about earlier writes; decide afresh on recovery.
+                self.pending.clear()
+                self.write_timeouts.clear()
             try:
                 if not self.storage_error:
                     await self.persist()
@@ -475,20 +518,23 @@ class AutopilotCoordinator(DataUpdateCoordinator):
                         await self.persist()
                         if key in decision.targets:
                             await self._write(key, decision.targets[key])
-                    for key, (value, deadline) in list(self.pending.items()):
+                    for key, (value, _deadline) in list(self.pending.items()):
                         state = self.hass.states.get(self.config[key])
                         actual = number(state.state) if state else None
                         if actual is not None and abs(actual - value) < 0.005:
                             self.pending.pop(key)
                             self.write_timeouts.pop(key, None)
-                        elif dt_util.utcnow().timestamp() >= deadline:
+                        elif self._write_failed(key):
                             raise HomeAssistantError(
                                 "Pump write was not confirmed within five minutes"
                             )
+            except ControlPaused as exc:
+                interlock = str(exc)
+                LOGGER.info("NIBE control paused: %s", interlock)
             except Exception as exc:
                 LOGGER.exception("NIBE controller stopped; no further writes will be sent")
                 self.enabled = False
-                self.error = f"write_failed: {type(exc).__name__}"
+                self.error = f"write_failed: {exc or type(exc).__name__}"
                 if not self.storage_error:
                     await self.persist()
             decision = self._evaluate()

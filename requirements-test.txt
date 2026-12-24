@@ -2,3 +2,5 @@ homeassistant==2026.9.4
 pytest-homeassistant-custom-component==0.13.367
 ruff==0.16.10
 PyYAML==6.0.3
+# Home Assistant 2026.9.4 needs this version; newer ones break the test plugin.
+habluetooth==6.26.11
